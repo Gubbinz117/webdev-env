@@ -78,7 +78,7 @@ services:
     volumes:
       - home:/home/dev
       - workspace:/workspace
-      # A name = Docker volume; an absolute host path (e.g. a NAS mount) = bind.
+      # Host folder from BACKUP_TARGET (e.g. /srv/devenv/backups); a bare name = Docker volume.
       - ${BACKUP_TARGET:-backups}:/backups
     # Caps so builds, test runs or a runaway process can't starve the other
     # services on the server. Tune to the host.
@@ -101,9 +101,12 @@ services:
     network_mode: "service:netguard"
     command: ["--addr", "tcp://127.0.0.1:1234", "--oci-worker-no-process-sandbox"]
     cap_drop: [NET_RAW]
+    # Ubuntu 23.10+ blocks unprivileged user namespaces unless an AppArmor
+    # profile allows them. devenv-buildkit (created once per server, see the
+    # guide) allows that for this container only.
     security_opt:
       - seccomp=unconfined
-      - apparmor=unconfined
+      - apparmor=${BUILDKIT_APPARMOR_PROFILE:-devenv-buildkit}
     volumes:
       - buildkit:/home/user/.local/share/buildkit
     mem_limit: ${BUILDKIT_MEM_LIMIT:-4g}

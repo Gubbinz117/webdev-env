@@ -41,7 +41,7 @@ Ubuntu server (Docker + Portainer)
     │                       └ tmux "claude" → claude --continue --remote-control
     │     volumes:  home → /home/dev        Claude Code, login, chats, toolchains
     │               workspace → /workspace  git repos
-    │               backups → /backups      daily archives (volume or NAS path)
+    │               backups → /backups      daily archives (/srv/devenv/backups on the host)
     └── buildkit  (shares netguard's network; listens on 127.0.0.1:1234; builds release images)
 
 Release stack "<project>" (separate): one service, image pinned in
@@ -58,6 +58,13 @@ deploy/portainer-stack.yml on the `release` branch, one /data volume
 | Caches, git config, buildx builder config | tmux and Claude, restarted with `--continue` |
 | SSH host keys (`~/.devenv/sshd`) | `/run/devenv/env` (env snapshot, tmpfs) |
 | All repos in `/workspace`, BuildKit cache | |
+
+Named volumes survive **Update the stack**, **Pull and redeploy**, restarts,
+image updates and reboots. They live on this machine under
+`/var/lib/docker/volumes/<stack>_<name>`. They're only lost if you remove them
+yourself, prune them while the stack is deleted, or **rename the stack**: the
+stack name is part of the volume names, so a new name means new, empty volumes.
+Deleting a stack on its own leaves its volumes in place.
 
 ### How the chat survives a redeploy
 1. Claude Code runs as an **interactive** session in tmux with
@@ -93,8 +100,13 @@ installs them from Ubuntu and GitHub's official apt repo, then signs `gh` in.
 `gh` prints a code and opens (or prints) a link to approve it in the browser:
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git unzip curl && sudo mkdir -p -m 755 /etc/apt/keyrings && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null && sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null && sudo apt-get update && sudo apt-get install -y gh && gh auth login --hostname github.com --git-protocol https --web
+sudo apt-get update && sudo apt-get install -y git unzip curl && sudo mkdir -p -m 755 /etc/apt/keyrings && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null && sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null && sudo apt-get update && sudo apt-get install -y gh && sudo usermod -aG docker "$USER" && gh auth login --hostname github.com --git-protocol https --web
 ```
+
+This also adds you to the `docker` group, so the guide's `docker` commands work
+without `sudo`. That takes effect after you log out and back in; until then,
+run `newgrp docker` in a Terminal first. That's also the fix for "permission
+denied while trying to connect to the Docker daemon socket".
 
 > **If gh warns that it's requesting an expiring token** and asks how to
 > proceed, choose **Set up gh as your Git credential helper (recommended)**.
@@ -102,6 +114,21 @@ sudo apt-get update && sudo apt-get install -y git unzip curl && sudo mkdir -p -
 > the token from gh. "Continue without it" would make pushes from the server
 > start failing within hours. You don't need SSH or a non-expiring token. This
 > only affects git on the server, not inside the dev containers.
+
+### Allow the image builder (Ubuntu 23.10 and later)
+
+Ubuntu blocks the user namespaces that rootless BuildKit needs, unless an
+AppArmor profile allows them. Create the `devenv-buildkit` profile once per
+server. The stack's `buildkit` service uses it, and AppArmor loads it again on
+every boot:
+
+```bash
+printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' '' 'profile devenv-buildkit flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/devenv-buildkit >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/devenv-buildkit && echo "devenv-buildkit profile loaded"
+```
+
+Without it, `buildkit` restarts in a loop, and its log shows `fork/exec
+/proc/self/exe: permission denied` mentioning
+`apparmor_restrict_unprivileged_userns`.
 
 ## 1. Put this repo on GitHub and publish the image
 
@@ -123,6 +150,16 @@ registry login:
 ```bash
 xdg-open "https://github.com/users/$(gh api user -q .login)/packages/container/webdev-env/settings" 2>/dev/null || echo "Open: https://github.com/users/$(gh api user -q .login)/packages/container/webdev-env/settings  → Change visibility → Public"
 ```
+
+> **Run this step only once.** The repo then exists on GitHub, so running it
+> again fails with "already exists". To apply a newer `webdev-env.zip`, download
+> it and run:
+>
+> ```bash
+> Z=$(ls -t ~/Downloads/webdev-env*.zip ~/webdev-env*.zip 2>/dev/null | head -1) && echo "Using $Z" && cd ~/src && unzip -o "$Z" && cd webdev-env && rm -rf rootfs/usr/local/share/devenv/templates/__pycache__ && git add -A && git commit -m "Update webdev-env" && git push && sleep 15 && gh run watch "$(gh run list -L1 --json databaseId -q '.[0].databaseId')" --exit-status
+> ```
+>
+> Then **Pull and redeploy** each dev stack in Portainer.
 
 **Once the environment works well, freeze it as version 1.** On github.com,
 open the `webdev-env` repo → **Releases** → **Draft a new release** →
@@ -162,8 +199,8 @@ Portainer → Stacks → **Add stack** → name `<project>-dev` →
 Under **Environment variables → Advanced mode**, paste `stack.env.example` and
 fill it in. At a minimum set `DEVENV_IMAGE`, `PROJECT_NAME`, `GIT_REPO_URL`,
 `GH_TOKEN` and `DEV_HOST`. `LAN_ALLOW` can stay empty for now (see *Network isolation* in Part C). For
-`BACKUP_TARGET`, consider a NAS path that's already mounted on the server
-(see *Backups* in Part C). Leave `APP_URL` until step 5. Then **Deploy the stack**.
+`BACKUP_TARGET`, use `/srv/devenv/backups` after creating it once (see
+*Backups* in Part C). Leave `APP_URL` until step 5. Then **Deploy the stack**.
 
 > Don't set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. Remote Control
 > only works with a claude.ai subscription login, and refuses API keys and
@@ -323,12 +360,12 @@ needed to rebuild the environment and carry on in the repo:
    **SAFE**: nothing exists only in the container. It tells you when it's done.
 2. Portainer → Stacks → `<project>-dev` → **Delete this stack**.
 3. Portainer → Volumes → filter `<project>-dev_` → select `home`, `workspace`
-   and `buildkit` (and `backups` if you didn't use a NAS path) → **Remove**.
+   and `buildkit` → **Remove**. Backups in `/srv/devenv/backups` are kept.
 4. Optional: revoke the project's `GH_TOKEN` on GitHub. The release stack
    `<project>` is separate. Leave it running, or delete it too.
 
-You lose only the old chat history and caches. If `BACKUP_TARGET` is a NAS
-folder, the last nightly archive is still there, so you can even get the old chat back.
+You lose only the old chat history and caches. The last nightly archive is
+still in `/srv/devenv/backups`, so you can even get the old chat back.
 
 **To bring it back:** follow *Adding another project* from step 2. For step 4,
 paste your shared settings plus the repo's `.devenv/stack.env`, then add the
@@ -448,14 +485,16 @@ holds:
 Toolchains and the Claude binary are left out because they reinstall
 themselves.
 
-`BACKUP_TARGET` is a Docker volume by default. Archives are prefixed with
-`PROJECT_NAME`, so all projects can share one host folder. To get copies off the
-server, set it to an **absolute path on the Ubuntu host**, e.g. a folder on
-the NAS share it already mounts. Create it first, owned by root and private:
+Set `BACKUP_TARGET=/srv/devenv/backups` so backups live in a plain folder on
+the Ubuntu machine. They then survive deleting a project's stack and volumes.
+All projects share the folder, and each archive is prefixed with its
+`PROJECT_NAME`. Create it once, owned by root and private:
 
 ```bash
-D=/mnt/<nas-share>/devenv-backups && sudo mkdir -p "$D" && sudo chmod 700 "$D" && ls -ld "$D"
+sudo mkdir -p /srv/devenv/backups && sudo chown root:root /srv/devenv /srv/devenv/backups && sudo chmod 755 /srv/devenv && sudo chmod 700 /srv/devenv/backups && ls -ld /srv/devenv/backups
 ```
+
+To look inside: `sudo ls -lh /srv/devenv/backups`.
 
 **Archives contain your Claude login** (mode 600), so keep the target
 private. Run a backup now, then list them:
@@ -554,8 +593,9 @@ to you. The rules cover:
   own project repo (fine-grained token), and the public internet.
 - **What it can't do:** reach your LAN or the Docker host, change the
   firewall, use the host `docker.sock`, run privileged containers, or deploy.
-- **BuildKit:** it runs rootless, but needs `seccomp=unconfined` and
-  `apparmor=unconfined` to create build sandboxes. It's firewalled like
+- **BuildKit:** it runs rootless, but needs `seccomp=unconfined` and its own
+  AppArmor profile (`devenv-buildkit`, which only adds permission to create user
+  namespaces) to create build sandboxes. It's firewalled like
   devenv and listens only on loopback. Remove it to build only in CI.
 - **Secrets:** they're stored in Portainer's stack env, so Portainer admins can
   read them. In the container they exist only in the environment and
