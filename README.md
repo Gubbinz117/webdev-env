@@ -172,7 +172,8 @@ publishes `:1.0.0`, `:1.0` and `:1`. Set every project's `DEVENV_IMAGE` to
 GitHub → Settings → Developer settings → **Fine-grained tokens** → Generate:
 - Repository access: **only** this project's repo
 - Permissions: Contents **RW**, Pull requests **RW**, Workflows **RW**,
-  Actions **R**, Metadata **R**
+  Actions **RW** (lets Claude start the release workflow when you tell it to),
+  Metadata **R**
 - Expiry: 90 days (put a reminder in your calendar to rotate it)
 
 **Optional: read access to other private repos** (reference code, shared
@@ -253,13 +254,15 @@ release workflow and stack file, and make a first 0.1.0 release."* It adds
 tag and image. Then do steps a–c below once, and add the Portainer stack.
 
 Each app repo has `deploy/portainer-stack.yml`, with the release image tag
-pinned in it. The `release` branch is what's live, and **only you can move it**.
+pinned in it. The `release` branch is what's live. Claude moves it **only when
+you tell it to release**, and you confirm with a tap on a permission prompt.
 
 ```
 Claude: build + push ghcr.io/<owner>/<repo>:1.4.0
      → bump image: in deploy/portainer-stack.yml on main, tag v1.4.0
-     → tells you "Ready: run Promote release with version 1.4.0"
-You:    GitHub app → Actions → Promote release → Run workflow (1.4.0) → Approve
+     → tells you "1.4.0 is ready"
+You:    "release 1.4.0" (in chat) → tap Allow on the permission prompt
+Claude: runs the Promote release workflow and watches it
 Action: checks tag, stack file and image all agree → moves `release` to v1.4.0
 Portainer: sees `release` changed → pulls stack file + image → redeploys
 ```
@@ -276,7 +279,9 @@ R=<owner>/<repo> V=0.1.0 && K=$(mktemp -d) && ssh-keygen -q -t ed25519 -N '' -C 
 ```
 
 **b. Environment** → repo Settings → Environments → `production`:
-- **Required reviewers**: yourself. Leave "Prevent self-review" unticked.
+- **Required reviewers**: leave empty, so Claude can deploy when you say so.
+  (Optional hard gate: add yourself. Every deploy then also needs an Approve
+  tap in the GitHub app.)
 - **Deployment branches and tags**: Selected → `main`.
 
 **c. Ruleset** → Settings → Rules → Rulesets → New branch ruleset `release-lock`:
@@ -386,9 +391,9 @@ stand. To bring back the old chat as well, restore the last archive (see
  Claude            does the work, runs tests and a local image build, reports back
  You (chat)        "Release it"
  Claude            pushes, publishes ghcr.io/…:1.5.0, writes the changelog, replies:
-                   "GitHub app → <repo> → Actions → Promote release →
-                    Run workflow → 1.5.0 → Run, then approve it"
- You (GitHub app)  tap Run, then Approve
+                   "1.5.0 is ready. Here's what changed. Say 'release 1.5.0' to deploy."
+ You (chat)        "release 1.5.0", then tap Allow on the permission prompt
+ Claude            runs Promote release and watches it go green
  Portainer         notices within ~5 min, pulls 1.5.0, redeploys
  Claude            (if APP_URL is in LAN_ALLOW) "1.5.0 is live at http://192.168.4.92:8100"
  You (browser)     evaluate it; the version shows in the app. Then back to chat with feedback
@@ -404,7 +409,7 @@ you updated in chat, and never asks you to run commands.
 | Talk to Claude | Claude app → **Code** → the session named by `CLAUDE_SESSION_NAME` |
 | Get permission prompts as phone notifications | In the chat, send `/config` and turn on **Push when actions required** (once) |
 | Try the latest work | Say "release it", then follow Claude's tap-by-tap reply |
-| Roll back | Say "roll back to 1.4.0", or run **Promote release** yourself in the GitHub app with the older version |
+| Roll back | Say "roll back to 1.4.0" and tap Allow, or run **Promote release** yourself in the GitHub app with the older version |
 | Start a fresh conversation | Say "start a new conversation". Claude runs `devenv claude new`; the session restarts and the old one stays saved |
 | Check the environment | Ask "what's the environment status?" |
 | Give Claude access to something on your network | Portainer → Stacks → `<project>-dev` → Editor → add `ip:port` to `LAN_ALLOW` → **Update the stack** |
@@ -585,14 +590,16 @@ to you. The rules cover:
   (never `build:`).
 - **Release path**: publish the image (local BuildKit with `REGISTRY_TOKEN`,
   otherwise the Actions template), then bump the stack file and tag. Then hand
-  over to you for *Promote release*. Claude never touches `release`.
+  wait for you to say "release X.Y.Z". Claude then runs *Promote release*,
+  after a permission prompt you tap to allow. It never pushes to `release` directly.
 
 ## Security notes
 
 - **What the agent can do:** sudo inside an unprivileged container, its
   own project repo (fine-grained token), and the public internet.
 - **What it can't do:** reach your LAN or the Docker host, change the
-  firewall, use the host `docker.sock`, run privileged containers, or deploy.
+  firewall, use the host `docker.sock`, run privileged containers, or deploy
+  without your say-so and a tap on the permission prompt.
 - **BuildKit:** it runs rootless, but needs `seccomp=unconfined` and its own
   AppArmor profile (`devenv-buildkit`, which only adds permission to create user
   namespaces) to create build sandboxes. It's firewalled like
@@ -610,6 +617,7 @@ to you. The rules cover:
 | Symptom | Fix |
 |---|---|
 | devenv/buildkit stuck "waiting" | `docker logs <project>-dev-netguard-1`. A `FATAL` line names the bad `LAN_ALLOW` entry or the failed rule |
+| `devenv login` says "claude: not found", or the install fails with `EACCES ... mkdir /home/dev/.local/share` | Older images left `~/.local` owned by root. Current images repair it on start. To fix it now, in the console run `sudo chown -R dev:dev ~/.local && curl -fsSL https://claude.ai/install.sh \| bash`, then `devenv login` |
 | Chat says Claude isn't signed in | Portainer console → `devenv login` (Part A, step 4) |
 | "Remote Control requires claude.ai subscription auth" | Remove `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` from the stack, update it, `devenv login` |
 | Session missing from the app after a redeploy | Portainer → restart `…-devenv-1`; if it's still missing, Portainer console → `devenv attach` → `/remote-control` |
@@ -636,6 +644,7 @@ webdev-env/
         etc/profile.d/devenv.sh                 PATH + env snapshot for login shells
         etc/ssh/sshd_config.d/devenv.conf       key-only SSH on 2222, persisted host keys
         etc/tmux.conf
+        etc/claude-code/managed-settings.json   always ask before deploy commands
         usr/local/bin/devenv-entrypoint         root start-up: apt manifest, sshd, bootstrap, backup timer
         usr/local/bin/devenv                    helper CLI (init, login, attach, status, ...)
         usr/local/bin/devenv-claude-loop        always-on Claude with --continue + Remote Control

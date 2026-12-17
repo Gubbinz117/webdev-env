@@ -1,17 +1,16 @@
 # Template: copy to .github/workflows/promote-release.yml in the app repo.
 #
 # The ONLY way the `release` branch moves, and so the only way Portainer
-# redeploys. You run it from the GitHub app or site (Actions > Promote release
-# > Run workflow > version). It waits for your approval on the `production`
-# environment, then fast-forwards (or, for a rollback, resets) `release` to
-# tag vX.Y.Z.
+# redeploys. Claude runs it (`gh workflow run promote-release.yml -f
+# version=X.Y.Z`) when you tell it to release, and Claude Code shows you a
+# permission prompt first. You can also run it yourself from the GitHub app:
+# Actions > Promote release > Run workflow.
 #
-# Why the dev-container agent can't deploy:
 #  - A ruleset on `release` blocks all updates. Its only bypass is the
-#    RELEASE_DEPLOY_KEY deploy key.
-#  - That key is an environment secret on `production`, so it's released only
-#    after you approve the run (required reviewer: you).
-#  - The agent's token has Actions: Read, so it can't start this workflow.
+#    RELEASE_DEPLOY_KEY deploy key, a secret of the `production` environment.
+#  - The environment only serves that secret to runs from `main`.
+#  - Optional hard gate: add yourself as a Required reviewer on `production`
+#    and every run waits for your Approve in the GitHub app as well.
 name: Promote release
 
 on:

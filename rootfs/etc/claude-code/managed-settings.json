@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "ask": [
+      "Bash(gh workflow run *)",
+      "Bash(gh workflow enable *)",
+      "Bash(gh api *dispatches*)",
+      "Bash(git push *release*)"
+    ]
+  }
+}
