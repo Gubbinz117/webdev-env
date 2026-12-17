@@ -13,7 +13,7 @@ FROM debian:trixie-slim
 ARG DEV_USER=dev
 ARG DEV_UID=1000
 ARG DEV_GID=1000
-ARG MISE_VERSION=latest
+ARG MISE_VERSION=
 
 LABEL org.opencontainers.image.title="webdev-env" \
       org.opencontainers.image.description="Generic web-service dev environment for Claude Code with Remote Control, persisted home and BuildKit release builds" \
@@ -53,7 +53,7 @@ RUN install -m 0755 -d /etc/apt/keyrings \
 
 # mise: the toolchain manager Claude uses for Python/Node/etc. The binary
 # lives in the image; everything it installs lives in the persisted home.
-RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise MISE_VERSION=${MISE_VERSION} sh \
+RUN [ -n "$MISE_VERSION" ] || unset MISE_VERSION; curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
  && mise --version
 
 # Non-root dev user with passwordless sudo (needed so Claude can apt-install;

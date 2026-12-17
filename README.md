@@ -78,6 +78,9 @@ and it exits after roughly 10 minutes without network.
 
 # Part A: One-time setup
 
+Everything here is done **on the Ubuntu server itself**: commands in its
+Terminal, and Portainer (`https://localhost:9443`) and GitHub in its browser.
+
 Steps 0–1 are **once per server**. Steps 2–5 are **once per project**. For
 the second and later projects, follow the short checklist in *Adding another
 project*, which reuses everything from the first.
@@ -87,20 +90,29 @@ project*, which reuses everything from the first.
 You need Ubuntu with Docker Engine and Portainer (already the case), plus
 `git`, `unzip` and the GitHub CLI on the host for the one-off setup. This
 installs them from Ubuntu and GitHub's official apt repo, then signs `gh` in.
-`gh` prints a code and a URL to open on any device:
+`gh` prints a code and opens (or prints) a link to approve it in the browser:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git unzip curl && sudo mkdir -p -m 755 /etc/apt/keyrings && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null && sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null && sudo apt-get update && sudo apt-get install -y gh && gh auth login --hostname github.com --git-protocol https --web
 ```
 
+> **If gh warns that it's requesting an expiring token** and asks how to
+> proceed, choose **Set up gh as your Git credential helper (recommended)**.
+> gh renews the token itself, and step 1 pushes over HTTPS, so git has to get
+> the token from gh. "Continue without it" would make pushes from the server
+> start failing within hours. You don't need SSH or a non-expiring token. This
+> only affects git on the server, not inside the dev containers.
+
 ## 1. Put this repo on GitHub and publish the image
 
-Copy `webdev-env.zip` to your home folder on the server. For example, from a
-Windows PC in PowerShell: `scp .\webdev-env.zip <user>@192.168.4.92:~`.
-Then on the server:
+On the server, download `webdev-env.zip` from the chat. Your browser saves it
+to `~/Downloads`. Then run this in a Terminal. It finds the newest
+`webdev-env*.zip` in Downloads (or your home folder), creates `~/src`, unzips
+into `~/src/webdev-env`, sets your git name and email from your GitHub
+account (using GitHub's private `noreply` address) and pushes it:
 
 ```bash
-mkdir -p ~/src && cd ~/src && unzip -o ~/webdev-env.zip && cd webdev-env && git init -b main && git add . && git commit -m "webdev-env: initial" && gh repo create webdev-env --public --source . --push && sleep 15 && gh run watch "$(gh run list -R "$(gh api user -q .login)/webdev-env" -L1 --json databaseId -q ".[0].databaseId")" -R "$(gh api user -q .login)/webdev-env" --exit-status
+Z=$(ls -t ~/Downloads/webdev-env*.zip ~/webdev-env*.zip 2>/dev/null | head -1) && echo "Using $Z" && mkdir -p ~/src && cd ~/src && unzip -o "$Z" && cd webdev-env && git config --global user.name "$(gh api user -q '.name // .login')" && git config --global user.email "$(gh api user -q .id)+$(gh api user -q .login)@users.noreply.github.com" && git init -b main && git add . && git commit -m "webdev-env: initial" && gh repo create webdev-env --public --source . --push && sleep 15 && gh run watch "$(gh run list -R "$(gh api user -q .login)/webdev-env" -L1 --json databaseId -q ".[0].databaseId")" -R "$(gh api user -q .login)/webdev-env" --exit-status
 ```
 
 The `Publish webdev-env` workflow builds `ghcr.io/<you>/webdev-env:edge` from
