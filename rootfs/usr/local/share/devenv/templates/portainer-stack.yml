@@ -1,0 +1,36 @@
+# Template: copy to deploy/portainer-stack.yml in the app repo and adapt.
+# This is the release's deployment unit: ONE service from ONE image. Portainer
+# deploys it from GitHub (Repository stack, ref refs/heads/release, automatic
+# updates + re-pull image on), so moving the `release` branch redeploys.
+# The image tag is pinned HERE and bumped on every release. Secrets and
+# settings come from the stack's environment variables in Portainer.
+
+services:
+  app:
+    image: ghcr.io/owner/repo:0.1.0   # bumped by each release
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      # List every runtime variable the app reads, with safe defaults.
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY}
+      DEBUG: ${DEBUG:-False}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost}
+      TZ: ${TZ:-Europe/London}
+      BACKUP_ON_START: ${BACKUP_ON_START:-true}
+      BACKUP_KEEP: ${BACKUP_KEEP:-10}
+    volumes:
+      - data:/data
+    mem_limit: ${APP_MEM_LIMIT:-2g}
+    cpus: ${APP_CPUS:-2}
+    # Use a check the image can actually run (slim images often lack curl;
+    # e.g. python -c "import urllib.request; urllib.request.urlopen(...)").
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+volumes:
+  data:

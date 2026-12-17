@@ -1,0 +1,123 @@
+# Portainer stack: one dev environment per project.
+#
+# Deploy one stack per project (stack name e.g. "myproject-dev"). Named
+# volumes are prefixed with the stack name, so every project gets its own
+# isolated home, workspace and build cache, and they survive redeploys.
+#
+# Network isolation: devenv and buildkit have no network of their own. They
+# share netguard's network namespace, and netguard (the only container with
+# NET_ADMIN) firewalls it: public internet allowed, LAN / Docker host blocked
+# except the exact LAN_ALLOW ip:port entries. Root inside devenv can't undo it.
+#
+# Set the variables in Portainer's "Environment variables" section (see
+# stack.env.example). Don't put secrets in this file.
+
+services:
+  netguard:
+    image: ${DEVENV_IMAGE:?set DEVENV_IMAGE e.g. ghcr.io/you/webdev-env:1}
+    hostname: ${PROJECT_NAME:-devenv}
+    restart: unless-stopped
+    entrypoint: ["/usr/bin/tini", "--", "/usr/local/bin/devenv-netguard"]
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      LAN_ALLOW: ${LAN_ALLOW:-}
+      EGRESS_BLOCK_EXTRA: ${EGRESS_BLOCK_EXTRA:-}
+    # Ports for devenv are published here, because devenv uses this namespace.
+    ports:
+      - "${SSH_PORT:-2222}:2222"
+      - "${DEV_PORTS_HOST:-8000-8009}:8000-8009"
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/netguard.ready"]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+    mem_limit: 64m
+    networks: [devnet]
+
+  devenv:
+    image: ${DEVENV_IMAGE:?set DEVENV_IMAGE e.g. ghcr.io/you/webdev-env:1}
+    restart: unless-stopped
+    network_mode: "service:netguard"
+    cap_drop: [NET_RAW, NET_ADMIN]
+    environment:
+      TZ: ${TZ:-Europe/London}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      PROJECT_NAME: ${PROJECT_NAME:?set PROJECT_NAME}
+      GIT_REPO_URL: ${GIT_REPO_URL:-}
+      GIT_USER_NAME: ${GIT_USER_NAME:-}
+      GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
+      GH_TOKEN: ${GH_TOKEN:-}
+      # Extra read-only tokens: owner/repo=TOKEN,owner=TOKEN (most specific wins)
+      GH_READ_TOKENS: ${GH_READ_TOKENS:-}
+      SSH_AUTHORIZED_KEYS: ${SSH_AUTHORIZED_KEYS:-}
+      CLAUDE_AUTOSTART: ${CLAUDE_AUTOSTART:-true}
+      CLAUDE_SESSION_NAME: ${CLAUDE_SESSION_NAME:-}
+      CLAUDE_PERMISSION_MODE: ${CLAUDE_PERMISSION_MODE:-acceptEdits}
+      CLAUDE_WORKDIR: ${CLAUDE_WORKDIR:-}
+      DEV_HOST: ${DEV_HOST:-localhost}
+      # Host side of the port mappings, so Claude can give correct links.
+      DEV_PORTS_HOST: ${DEV_PORTS_HOST:-8000-8009}
+      SSH_PORT: ${SSH_PORT:-2222}
+      # Where the released app is deployed (link Claude gives you after a release).
+      APP_URL: ${APP_URL:-}
+      # Read-only copy so Claude knows what it may reach (enforced by netguard).
+      LAN_ALLOW: ${LAN_ALLOW:-}
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-true}
+      BACKUP_HOUR: ${BACKUP_HOUR:-3}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+      BACKUP_DIR: /backups
+      BUILDKIT_HOST: tcp://127.0.0.1:1234
+      # Optional: lets Claude push release images straight from here.
+      REGISTRY: ${REGISTRY:-ghcr.io}
+      REGISTRY_USER: ${REGISTRY_USER:-}
+      REGISTRY_TOKEN: ${REGISTRY_TOKEN:-}
+    volumes:
+      - home:/home/dev
+      - workspace:/workspace
+      # A name = Docker volume; an absolute host path (e.g. a NAS mount) = bind.
+      - ${BACKUP_TARGET:-backups}:/backups
+    # Caps so builds, test runs or a runaway process can't starve the other
+    # services on the server. Tune to the host.
+    mem_limit: ${DEVENV_MEM_LIMIT:-6g}
+    cpus: ${DEVENV_CPUS:-2}
+    pids_limit: 4096
+    depends_on:
+      netguard:
+        condition: service_healthy
+        restart: true
+
+  # Rootless BuildKit, so Claude can build release images without a host
+  # docker.sock or privileged Docker-in-Docker. It shares netguard's namespace,
+  # so build steps (RUN ...) get the same LAN block, and it listens on
+  # loopback only. Optional: remove it (and BUILDKIT_HOST above) to build
+  # only in GitHub Actions.
+  buildkit:
+    image: moby/buildkit:${BUILDKIT_VERSION:-v0.18.2}-rootless
+    restart: unless-stopped
+    network_mode: "service:netguard"
+    command: ["--addr", "tcp://127.0.0.1:1234", "--oci-worker-no-process-sandbox"]
+    cap_drop: [NET_RAW]
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    volumes:
+      - buildkit:/home/user/.local/share/buildkit
+    mem_limit: ${BUILDKIT_MEM_LIMIT:-4g}
+    cpus: ${BUILDKIT_CPUS:-2}
+    depends_on:
+      netguard:
+        condition: service_healthy
+        restart: true
+
+volumes:
+  home:
+  workspace:
+  buildkit:
+  backups:
+
+networks:
+  devnet:

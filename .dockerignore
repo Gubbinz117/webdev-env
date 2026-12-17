@@ -1,0 +1,7 @@
+.git
+.github
+*.md
+!rootfs/**/*.md
+stack.env*
+.env*
+docker-compose.yml

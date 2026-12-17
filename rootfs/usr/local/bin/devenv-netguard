@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# netguard: owns the network namespace that devenv and buildkit share
+# (network_mode: service:netguard) and applies an egress firewall to it.
+#
+# Only this container has CAP_NET_ADMIN. devenv and buildkit don't, so even
+# root inside them (via sudo) can't change or flush these rules.
+#
+# Policy (OUTPUT chain, i.e. traffic leaving the shared namespace):
+#   allow  loopback (Docker DNS at 127.0.0.11, devenv <-> buildkit on 127.0.0.1)
+#   allow  replies to inbound connections (SSH, dev-server ports)
+#   allow  each LAN_ALLOW entry: "ip[/cidr]:port[/tcp|udp]", comma or space separated
+#   reject private, CGNAT, link-local, multicast and reserved ranges (LAN, Docker
+#          host/bridges, Tailscale, cloud metadata), v4 and v6
+#   allow  everything else (public internet: GitHub, Anthropic, package registries)
+#
+# Fails closed: any error exits non-zero before the ready marker is written,
+# so devenv/buildkit never start (depends_on: service_healthy).
+set -euo pipefail
+
+log() { printf '[netguard] %s\n' "$*"; }
+die() { log "FATAL: $*"; exit 1; }
+
+READY=/run/netguard.ready
+rm -f "${READY}"
+
+BLOCK4=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16
+        0.0.0.0/8 192.0.0.0/24 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4)
+BLOCK6=(fc00::/7 fe80::/10 ff00::/8 ::ffff:0:0/96 64:ff9b::/96)
+
+# Extra ranges to block (e.g. your public IP, to stop router hairpin NAT).
+read -r -a EXTRA <<<"$(tr ',' ' ' <<<"${EGRESS_BLOCK_EXTRA:-}")"
+
+setup_family() {
+  local ipt="$1"; shift
+  local -a blocks=("$@")
+  "${ipt}" -w -N DEVENV-EGRESS 2>/dev/null || "${ipt}" -w -F DEVENV-EGRESS
+  "${ipt}" -w -C OUTPUT -j DEVENV-EGRESS 2>/dev/null || "${ipt}" -w -I OUTPUT 1 -j DEVENV-EGRESS
+  "${ipt}" -w -A DEVENV-EGRESS -o lo -j RETURN
+  "${ipt}" -w -A DEVENV-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  for cidr in "${blocks[@]}"; do
+    "${ipt}" -w -A DEVENV-EGRESS -d "${cidr}" -j REJECT
+  done
+}
+
+# Build the IPv4 chain without the final rejects first, so LAN_ALLOW entries
+# sit above them.
+iptables -w -N DEVENV-EGRESS 2>/dev/null || iptables -w -F DEVENV-EGRESS
+iptables -w -C OUTPUT -j DEVENV-EGRESS 2>/dev/null || iptables -w -I OUTPUT 1 -j DEVENV-EGRESS
+iptables -w -A DEVENV-EGRESS -o lo -j RETURN
+iptables -w -A DEVENV-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+
+allowed=()
+for entry in $(tr ',' ' ' <<<"${LAN_ALLOW:-}"); do
+  [[ "${entry}" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?):([0-9]{1,5})(/(tcp|udp))?$ ]] \
+    || die "invalid LAN_ALLOW entry '${entry}' (want ip[/cidr]:port[/tcp|udp])"
+  dst="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[4]}"; proto="${BASH_REMATCH[6]:-tcp}"
+  (( port >= 1 && port <= 65535 )) || die "bad port in '${entry}'"
+  iptables -w -A DEVENV-EGRESS -p "${proto}" -d "${dst}" --dport "${port}" -j RETURN
+  allowed+=("${dst}:${port}/${proto}")
+done
+
+for cidr in "${BLOCK4[@]}" "${EXTRA[@]}"; do
+  [[ -n "${cidr}" && "${cidr}" != *:* ]] || continue
+  iptables -w -A DEVENV-EGRESS -d "${cidr}" -j REJECT
+done
+
+# IPv6: only if the namespace has it. No LAN_ALLOW for v6 (give v4 addresses).
+if [[ -e /proc/net/if_inet6 ]] && ip6tables -w -L >/dev/null 2>&1; then
+  setup_family ip6tables "${BLOCK6[@]}"
+  for cidr in "${EXTRA[@]}"; do
+    [[ "${cidr}" == *:* ]] && ip6tables -w -A DEVENV-EGRESS -d "${cidr}" -j REJECT
+  done
+  log "IPv6 egress rules applied"
+fi
+
+log "LAN blocked. Allowed exceptions: ${allowed[*]:-none}"
+iptables -w -S DEVENV-EGRESS | sed 's/^/[netguard]   /'
+
+# Self-test: the Docker host gateway must now be unreachable.
+gw="$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')" || gw=""
+if [[ -n "${gw}" ]] && timeout 3 bash -c "exec 3<>/dev/tcp/${gw}/9443" 2>/dev/null; then
+  die "self-test failed: host gateway ${gw}:9443 is still reachable"
+fi
+
+touch "${READY}"
+log "Ready."
+exec sleep infinity

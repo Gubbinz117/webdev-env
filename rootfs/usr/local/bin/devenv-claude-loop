@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Keeps one interactive Claude Code session alive inside tmux, connected to
+# Remote Control, and resumes the SAME conversation after every restart or
+# redeploy. Runs as the dev user.
+#
+# The conversation transcript lives in ~/.claude/projects/ on the home
+# volume. `claude --continue` reloads it and reconnects to the Remote Control
+# session recorded in that conversation, so the chat in the Claude app carries
+# on after a redeploy.
+set -uo pipefail
+
+STATE="${HOME}/.devenv"
+NAME="${CLAUDE_SESSION_NAME:-${PROJECT_NAME:-devenv}}"
+MODE="${CLAUDE_PERMISSION_MODE:-acceptEdits}"
+if [[ -n "${CLAUDE_WORKDIR:-}" ]]; then WD="${CLAUDE_WORKDIR}"
+elif [[ -n "${PROJECT_NAME:-}" ]]; then WD="/workspace/${PROJECT_NAME}"
+else WD=/workspace; fi
+mkdir -p "${WD}"; cd "${WD}" || exit 1
+
+logged_in() {
+  local out
+  out="$(claude auth status 2>/dev/null)" || return 1
+  if jq -e . >/dev/null 2>&1 <<<"${out}"; then
+    jq -e '.loggedIn == true' >/dev/null <<<"${out}"
+  else
+    grep -qiE 'logged in|authenticated' <<<"${out}" && ! grep -qiE 'not logged in|not authenticated' <<<"${out}"
+  fi
+}
+
+has_history() {
+  # Claude Code keys transcripts by the working directory, with every
+  # non-alphanumeric character replaced by '-'.
+  local key; key="$(sed 's/[^A-Za-z0-9]/-/g' <<<"${WD}")"
+  compgen -G "${HOME}/.claude/projects/${key}/*.jsonl" >/dev/null
+}
+
+while true; do
+  if [[ -f "${STATE}/claude.paused" ]]; then sleep 10; continue; fi
+
+  if ! command -v claude >/dev/null 2>&1; then
+    echo "Claude Code isn't installed yet. Waiting... (or run: devenv init)"; sleep 30; continue
+  fi
+
+  if ! logged_in; then
+    clear
+    cat <<EOF
+Claude Code isn't signed in yet.
+
+Remote Control needs your claude.ai subscription login (not an API key
+or setup-token). In ANOTHER shell in this container, run:
+
+    devenv login
+
+and open the URL it prints on any device. This screen continues
+by itself once you're signed in. You only need to do this once,
+because the login is saved in the home volume.
+EOF
+    sleep 15; continue
+  fi
+
+  args=(--remote-control "${NAME}" --permission-mode "${MODE}")
+  if [[ -f "${STATE}/claude.fresh" ]]; then
+    rm -f "${STATE}/claude.fresh"
+  elif has_history; then
+    args=(--continue "${args[@]}")
+  fi
+
+  echo "[devenv] $(date -Is) starting: claude ${args[*]}  (in ${WD})"
+  started=$(date +%s)
+  claude "${args[@]}"
+  rc=$?
+  # A --continue that dies at once (e.g. a corrupt or missing transcript)
+  # would loop forever, so fall back to a fresh conversation next time.
+  if (( rc != 0 && $(date +%s) - started < 20 )) && [[ "${args[0]}" == "--continue" ]]; then
+    echo "[devenv] --continue failed quickly (exit ${rc}); next start will be a fresh conversation."
+    touch "${STATE}/claude.fresh"
+  fi
+  echo "[devenv] Claude exited (${rc}). Restarting in 5s. Run 'devenv claude stop' to pause."
+  sleep 5
+done

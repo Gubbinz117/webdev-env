@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Container entrypoint (runs as root under tini).
+#
+# Everything here is idempotent: it runs on every start, including after a
+# Portainer redeploy recreates the container from scratch. Anything that must
+# survive a redeploy lives in /home/dev (home volume) or /workspace
+# (workspace volume) — never in the container filesystem.
+set -euo pipefail
+
+log() { printf '[devenv] %s\n' "$*"; }
+
+DEV_USER="${DEV_USER:-dev}"
+DEV_HOME="/home/${DEV_USER}"
+STATE="${DEV_HOME}/.devenv"
+
+# ---------------------------------------------------------------- timezone
+if [[ -n "${TZ:-}" && -f "/usr/share/zoneinfo/${TZ}" ]]; then
+  ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
+  echo "${TZ}" > /etc/timezone
+fi
+
+# ------------------------------------------------- optional UID/GID remap
+if [[ -n "${PUID:-}" && "${PUID}" != "$(id -u "${DEV_USER}")" ]]; then
+  log "Remapping ${DEV_USER} UID to ${PUID}"
+  usermod -u "${PUID}" "${DEV_USER}"
+fi
+if [[ -n "${PGID:-}" && "${PGID}" != "$(id -g "${DEV_USER}")" ]]; then
+  log "Remapping ${DEV_USER} GID to ${PGID}"
+  groupmod -g "${PGID}" "${DEV_USER}"
+fi
+# A freshly created named volume can be root-owned; fix only the top level
+# and our own state dirs (never a recursive chown of the whole home).
+chown "${DEV_USER}:${DEV_USER}" "${DEV_HOME}" /workspace
+install -d -o "${DEV_USER}" -g "${DEV_USER}" -m 0755 "${STATE}" "${DEV_HOME}/.local/bin" "${DEV_HOME}/.ssh"
+chmod 0700 "${DEV_HOME}/.ssh"
+[[ -f "${STATE}/apt-packages.txt" ]] || {
+  printf '# One Debian package per line. Reinstalled on every container start.\n# Add with: devenv apt-add <pkg>...\n' > "${STATE}/apt-packages.txt"
+  chown "${DEV_USER}:${DEV_USER}" "${STATE}/apt-packages.txt"
+}
+
+# ------------------------------------------- credential sanity warnings
+if [[ -n "${ANTHROPIC_API_KEY:-}" || -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" || -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+  log "WARNING: ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_AUTH_TOKEN is set."
+  log "WARNING: Remote Control needs a claude.ai subscription login and will refuse these. Remove them from the stack."
+fi
+if [[ -n "${DISABLE_TELEMETRY:-}" || -n "${DO_NOT_TRACK:-}" ]]; then
+  log "WARNING: DISABLE_TELEMETRY / DO_NOT_TRACK can stop Remote Control connecting."
+fi
+
+# --------------------------------------- runtime env for login shells
+# Container env vars are not inherited by SSH or `runuser -l` sessions, so
+# snapshot them into a tmpfs file only the dev user can read. It is rebuilt
+# on every start and never written to a volume.
+install -d -m 0755 /run/devenv
+env_file=/run/devenv/env
+: > "${env_file}"
+while IFS='=' read -r -d '' name value; do
+  case "${name}" in
+    HOME|PWD|OLDPWD|SHLVL|_|HOSTNAME|PATH|TERM|USER|LOGNAME|SHELL|MAIL) continue ;;
+  esac
+  [[ "${name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+  printf 'export %s=%q\n' "${name}" "${value}" >> "${env_file}"
+done < <(env -0)
+chown "${DEV_USER}:${DEV_USER}" "${env_file}"
+chmod 0600 "${env_file}"
+
+# ------------------------------------------ persisted system customisation
+# 1. root-setup.sh: for things apt-add can't do alone (extra apt repos,
+#    /etc tweaks). Claude may edit it; dev already has sudo, so this grants
+#    nothing new.
+if [[ -x "${STATE}/root-setup.sh" ]]; then
+  log "Running ${STATE}/root-setup.sh"
+  "${STATE}/root-setup.sh" || log "WARNING: root-setup.sh failed (continuing)"
+fi
+# 2. apt manifest: reinstall any system packages Claude added previously.
+mapfile -t want < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' "${STATE}/apt-packages.txt" | grep -v '^$' || true)
+missing=()
+for p in "${want[@]}"; do
+  status="$(dpkg-query -W -f='${Status}' "${p}" 2>/dev/null || true)"
+  [[ "${status}" == *"install ok installed"* ]] || missing+=("${p}")
+done
+if (( ${#missing[@]} )); then
+  log "Reinstalling apt packages from manifest: ${missing[*]}"
+  apt-get update -qq
+  apt-get install -y --no-install-recommends "${missing[@]}" || log "WARNING: some manifest packages failed to install"
+fi
+
+# ------------------------------------------------------------------- sshd
+# Host keys persist in the home volume so the fingerprint survives redeploys.
+keydir="${STATE}/sshd"
+install -d -o root -g root -m 0700 "${keydir}"
+for t in ed25519 rsa; do
+  [[ -f "${keydir}/ssh_host_${t}_key" ]] || ssh-keygen -q -t "${t}" -N '' -f "${keydir}/ssh_host_${t}_key"
+done
+install -d -o root -g root -m 0755 /etc/ssh/authorized_keys
+printf '%s\n' "${SSH_AUTHORIZED_KEYS:-}" > "/etc/ssh/authorized_keys/${DEV_USER}"
+chmod 0644 "/etc/ssh/authorized_keys/${DEV_USER}"
+if [[ -z "${SSH_AUTHORIZED_KEYS:-}" && ! -s "${DEV_HOME}/.ssh/authorized_keys" ]]; then
+  log "No SSH keys configured: use the Portainer console (exec as user '${DEV_USER}') until SSH_AUTHORIZED_KEYS is set."
+fi
+
+# ------------------------------------------------------ dev-user bootstrap
+runuser -l "${DEV_USER}" -c '/usr/local/bin/devenv init' || log "WARNING: devenv init reported a problem (see above)"
+
+# ------------------------------------------- Claude Code + Remote Control
+if [[ "${CLAUDE_AUTOSTART:-true}" == "true" ]]; then
+  runuser -l "${DEV_USER}" -c 'tmux has-session -t claude 2>/dev/null || tmux new-session -d -s claude /usr/local/bin/devenv-claude-loop'
+  log "Claude Code is running in tmux session 'claude' (attach with: devenv attach)"
+fi
+
+# ------------------------------------------------------- daily backups
+if [[ "${BACKUP_ENABLED:-true}" == "true" ]]; then
+  (
+    hour="${BACKUP_HOUR:-3}"
+    while true; do
+      now=$(date +%s)
+      next=$(date -d "today ${hour}:00" +%s)
+      (( next > now )) || next=$(date -d "tomorrow ${hour}:00" +%s)
+      sleep $(( next - now ))
+      /usr/local/bin/devenv-backup || log "WARNING: scheduled backup failed"
+    done
+  ) &
+  log "Daily backup at ${BACKUP_HOUR:-3}:00 to ${BACKUP_DIR:-/backups} (keeping ${BACKUP_KEEP:-7})"
+fi
+
+log "Ready. SSH on container port 2222 as '${DEV_USER}'."
+exec /usr/sbin/sshd -D -e

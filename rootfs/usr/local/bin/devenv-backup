@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Backs up what can't be re-downloaded: Claude login + transcripts, devenv
+# state, git/gh config, and all repos (minus rebuildable dependency folders).
+# Toolchains, caches and the Claude binary are left out; they reinstall
+# themselves. Runs as root. Called daily by the entrypoint's loop, or by hand:
+#   sudo devenv-backup
+set -euo pipefail
+
+DEV_HOME="/home/${DEV_USER:-dev}"
+DEST="${BACKUP_DIR:-/backups}"
+KEEP="${BACKUP_KEEP:-7}"
+NAME="${PROJECT_NAME:-devenv}"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+out="${DEST}/${NAME}-${stamp}.tar.gz"
+
+mkdir -p "${DEST}"
+chmod 0700 "${DEST}"
+tmp="${out}.partial"
+
+# Paths are relative to / so restores are a plain `tar -xzf ... -C /`.
+cd /
+items=()
+for p in "${DEV_HOME#/}/.claude" "${DEV_HOME#/}/.claude.json" "${DEV_HOME#/}/.devenv" \
+         "${DEV_HOME#/}/.config" "${DEV_HOME#/}/.gitconfig" "${DEV_HOME#/}/.ssh" \
+         "${DEV_HOME#/}/.docker" workspace; do
+  [[ -e "${p}" ]] && items+=("${p}")
+done
+
+tar -czf "${tmp}" \
+  --exclude='node_modules' --exclude='.venv' --exclude='venv' \
+  --exclude='__pycache__' --exclude='.mypy_cache' --exclude='.pytest_cache' \
+  --exclude='dist' --exclude='.cache' \
+  --exclude="${DEV_HOME#/}/.claude/local" \
+  --warning=no-file-changed \
+  "${items[@]}" || [[ $? -eq 1 ]]   # exit 1 = files changed while reading; acceptable
+mv "${tmp}" "${out}"
+chmod 0600 "${out}"
+echo "[backup] wrote ${out} ($(du -h "${out}" | cut -f1))"
+
+# Retention: keep the newest $KEEP archives for this project.
+mapfile -t old < <(ls -1t "${DEST}/${NAME}-"*.tar.gz 2>/dev/null | tail -n +"$((KEEP + 1))")
+for f in "${old[@]}"; do rm -f -- "${f}"; done

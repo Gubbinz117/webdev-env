@@ -1,0 +1,77 @@
+# Template: copy to .github/workflows/promote-release.yml in the app repo.
+#
+# The ONLY way the `release` branch moves, and so the only way Portainer
+# redeploys. You run it from the GitHub app or site (Actions > Promote release
+# > Run workflow > version). It waits for your approval on the `production`
+# environment, then fast-forwards (or, for a rollback, resets) `release` to
+# tag vX.Y.Z.
+#
+# Why the dev-container agent can't deploy:
+#  - A ruleset on `release` blocks all updates. Its only bypass is the
+#    RELEASE_DEPLOY_KEY deploy key.
+#  - That key is an environment secret on `production`, so it's released only
+#    after you approve the run (required reviewer: you).
+#  - The agent's token has Actions: Read, so it can't start this workflow.
+name: Promote release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to deploy (e.g. 1.4.0). Use an older one to roll back."
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: promote-release
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Validate input
+        run: |
+          [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be X.Y.Z"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+          fetch-depth: 0
+
+      - name: Check tag and stack file agree
+        id: check
+        run: |
+          set -euo pipefail
+          tag="v${{ inputs.version }}"
+          git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "::error::tag ${tag} not found"; exit 1; }
+          image="$(git show "${tag}:deploy/portainer-stack.yml" | sed -nE 's/^[[:space:]]*image:[[:space:]]*([^[:space:]#]+).*/\1/p' | head -n1)"
+          [[ -n "${image}" ]] || { echo "::error::no image: line in deploy/portainer-stack.yml at ${tag}"; exit 1; }
+          [[ "${image}" == *":${{ inputs.version }}" ]] || { echo "::error::stack file at ${tag} deploys ${image}, not version ${{ inputs.version }}"; exit 1; }
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check image exists
+        run: docker buildx imagetools inspect "${{ steps.check.outputs.image }}" >/dev/null
+
+      - name: Move release branch
+        run: |
+          set -euo pipefail
+          before="$(git rev-parse -q --verify origin/release || echo none)"
+          git push --force origin "${{ steps.check.outputs.tag }}^{commit}:refs/heads/release"
+          {
+            echo "### Released ${{ steps.check.outputs.tag }}"
+            echo "- Image: \`${{ steps.check.outputs.image }}\`"
+            echo "- release: \`${before}\` → \`$(git rev-parse "${{ steps.check.outputs.tag }}^{commit}")\`"
+            echo "- Portainer redeploys at its next GitOps check (or immediately via webhook)."
+          } >> "$GITHUB_STEP_SUMMARY"
